@@ -4,14 +4,13 @@ import os
 import re
 import sqlite3
 from html import unescape
-from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
-from bs4 import BeautifulSoup
 from aiogram import Bot, Dispatcher, F, Router, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from bs4 import BeautifulSoup
 
 # ================= الإعدادات الأساسية =================
 API_TOKEN = os.getenv("BOT_TOKEN", "9278625445:AAGeNwJgf9WYAJmq-voRkGlwz3QPJHWwFqk")
@@ -94,7 +93,6 @@ GIFT_LINK_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# تخزين مؤقت لبيانات الهدايا لاستخدامها عند الضغط على الأزرار
 GIFT_CACHE: dict[str, dict] = {}
 
 
@@ -126,7 +124,6 @@ async def fetch_gift_attributes(slug: str, num: str) -> dict:
 
         soup = BeautifulSoup(html, "html.parser")
 
-        # محاولة استخراج السمات من جداول أو صفوف صفحة الهدية
         for row in soup.find_all(["tr", "div", "p"]):
             text = " ".join(unescape(row.get_text(" ")).split())
             lower = text.lower()
@@ -143,7 +140,6 @@ async def fetch_gift_attributes(slug: str, num: str) -> dict:
                 if len(parts) == 2:
                     data["symbol"] = parts[1].strip()
 
-        # احتياطي من وصف الميتا في حال عدم ظهور الجداول
         if not data["model"] or not data["backdrop"]:
             og_desc = soup.find("meta", property="og:description")
             if og_desc and og_desc.get("content"):
@@ -171,7 +167,7 @@ async def query_mrkt_gifts(gift_info: dict, mode: str) -> dict:
         return {
             "error": (
                 "لم يتم ضبط توكن MRKT بعد.\n"
-                "أرسله للمالك أو استخدم الأمر `/setmrkt <التوكن>` من لوحة الأدمن."
+                "استخدم الأمر `/setmrkt <التوكن>` من حساب المالك."
             )
         }
 
@@ -254,7 +250,6 @@ async def query_mrkt_gifts(gift_info: dict, mode: str) -> dict:
                         if val is None:
                             return None
                         num_val = float(val)
-                        # إذا كانت القيمة بالنانو تون (أكبر من 100000) نحولها إلى TON
                         return num_val / 1e9 if num_val > 100000 else num_val
 
                     return {
@@ -334,8 +329,10 @@ def build_owner_keyboard() -> InlineKeyboardMarkup:
 # ================= أوامر المالك ولوحة الأدمن =================
 @router.message(Command("start"))
 async def cmd_start(message: types.Message):
-    role_text = "مالك البوت 👑" if is_owner(message.from_user.id) else (
-        "مشرف في البوت 🛡️" if is_bot_admin(message.from_user.id) else "مستخدم"
+    role_text = (
+        "مالك البوت 👑"
+        if is_owner(message.from_user.id)
+        else ("مشرف في البوت 🛡️" if is_bot_admin(message.from_user.id) else "مستخدم")
     )
     await message.answer(
         f"أهلاً بك ({role_text})!\n\n"
@@ -378,7 +375,10 @@ async def cmd_add_admin(message: types.Message):
             target_id = int(parts[1])
 
     if not target_id:
-        await message.answer("اكتب `/addadmin 123456789` أو رد على رسالة الشخص بالأمر `/addadmin`.", parse_mode="Markdown")
+        await message.answer(
+            "اكتب `/addadmin 123456789` أو رد على رسالة الشخص بالأمر `/addadmin`.",
+            parse_mode="Markdown",
+        )
         return
 
     if add_bot_admin(target_id):
@@ -401,7 +401,10 @@ async def cmd_del_admin(message: types.Message):
             target_id = int(parts[1])
 
     if not target_id:
-        await message.answer("اكتب `/deladmin 123456789` أو رد على رسالة الشخص بالأمر `/deladmin`.", parse_mode="Markdown")
+        await message.answer(
+            "اكتب `/deladmin 123456789` أو رد على رسالة الشخص بالأمر `/deladmin`.",
+            parse_mode="Markdown",
+        )
         return
 
     remove_bot_admin(target_id)
@@ -415,11 +418,13 @@ async def cmd_set_mrkt(message: types.Message):
 
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.answer("الاستخدام الصحيح:\n`/setmrkt <Authorization_Token>`", parse_mode="Markdown")
+        await message.answer(
+            "الاستخدام الصحيح:\n`/setmrkt <Authorization_Token>`",
+            parse_mode="Markdown",
+        )
         return
 
     set_mrkt_token(parts[1].strip())
-    # حذف رسالة التوكن من الدردشة لحماية الخصوصية إن أمكن
     try:
         await message.delete()
     except Exception:
@@ -584,25 +589,39 @@ async def handle_mrkt_callbacks(callback: types.CallbackQuery):
     await callback.message.answer("\n".join(lines), parse_mode="Markdown")
 
 
-# ================= خادم الويب لـ Render =================
+# ================= خادم الويب وتشغيل البوت باستقرار =================
 async def health_check(request):
-    return web.Response(text="Bot is running!")
+    return web.Response(text="OK")
 
 
 async def start_web_server():
-    port = int(os.getenv("PORT", 8080))
+    port = int(os.getenv("PORT", "8080"))
     app = web.Application()
     app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+    logging.info(f"Web server listening on port {port}")
+
+
+async def run_bot_polling():
+    while True:
+        try:
+            logging.info("البوت يعمل الآن بنجاح...")
+            await dp.start_polling(bot, handle_signals=False)
+            break
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logging.error(f"انقطع اتصال Polling مؤقتاً: {e} — إعادة المحاولة خلال 5 ثوانٍ...")
+            await asyncio.sleep(5)
 
 
 async def main():
     await start_web_server()
-    logging.info("البوت يعمل الآن بنجاح...")
-    await dp.start_polling(bot)
+    await run_bot_polling()
 
 
 if __name__ == "__main__":
