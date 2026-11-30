@@ -1,3 +1,4 @@
-aiogram
-aiohttp
-beautifulsoup4
+aiogram>=3.0.0
+aiohttp>=3.9.0
+beautifulsoup4>=4.12.0
+yt-dlp>=2024.10.0
