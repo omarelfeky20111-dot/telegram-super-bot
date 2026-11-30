@@ -2,197 +2,589 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
+from html import unescape
+from urllib.parse import quote
+
 import aiohttp
 from aiohttp import web
 from bs4 import BeautifulSoup
-from aiogram import Bot, Dispatcher, types, F
+from aiogram import Bot, Dispatcher, F, Router, types
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ChatPermissions
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-API_TOKEN = "9278625445:AAGeNwJgf9WYAJmq-voRkGlwz3QPJHWwFqk"
-BOT_OWNER_ID = 570771969
+# ================= الإعدادات الأساسية =================
+API_TOKEN = os.getenv("BOT_TOKEN", "9278625445:AAGeNwJgf9WYAJmq-voRkGlwz3QPJHWwFqk")
+BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "570771969"))
+MRKT_API_BASE = "https://api.tgmrkt.io/api/v1"
 
 logging.basicConfig(level=logging.INFO)
+
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
+router = Router()
+dp.include_router(router)
 
-group_settings = {}
-group_admins = {}
+# ================= قاعدة البيانات (SQLite) =================
+conn = sqlite3.connect("bot_data.db", check_same_thread=False)
+cursor = conn.cursor()
 
-
-def get_group_config(chat_id):
-    if chat_id not in group_settings:
-        group_settings[chat_id] = {
-            "lock_links": True,
-            "lock_forwards": False,
-            "anti_spam": True,
-        }
-    if chat_id not in group_admins:
-        group_admins[chat_id] = set()
-    return group_settings[chat_id]
-
-
-async def get_crypto_price(coin_id="the-open-network", amount=1.0):
-    url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=usd,sar"
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url) as resp:
-            if resp.status == 200:
-                data = await resp.json()
-                if coin_id in data:
-                    usd = data[coin_id]["usd"] * amount
-                    sar = data[coin_id]["sar"] * amount
-                    return usd, sar
-    return None, None
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS bot_admins (
+    user_id INTEGER PRIMARY KEY
+)
+""")
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+)
+""")
+conn.commit()
 
 
-async def check_collectible_price(link_or_user: str):
-    clean = link_or_user.replace("https://t.me/", "").replace("@", "").strip()
-    url = f"https://fragment.com/username/{clean}"
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url) as resp:
-            if resp.status == 200:
+def is_owner(user_id: int) -> bool:
+    return user_id == BOT_OWNER_ID
+
+
+def is_bot_admin(user_id: int) -> bool:
+    if is_owner(user_id):
+        return True
+    cursor.execute("SELECT 1 FROM bot_admins WHERE user_id = ?", (user_id,))
+    return cursor.fetchone() is not None
+
+
+def add_bot_admin(user_id: int) -> bool:
+    if is_owner(user_id):
+        return False
+    cursor.execute("INSERT OR IGNORE INTO bot_admins (user_id) VALUES (?)", (user_id,))
+    conn.commit()
+    return True
+
+
+def remove_bot_admin(user_id: int) -> None:
+    cursor.execute("DELETE FROM bot_admins WHERE user_id = ?", (user_id,))
+    conn.commit()
+
+
+def get_bot_admins() -> list[int]:
+    cursor.execute("SELECT user_id FROM bot_admins")
+    return [row[0] for row in cursor.fetchall()]
+
+
+def get_mrkt_token() -> str:
+    cursor.execute("SELECT value FROM settings WHERE key = 'MRKT_TOKEN'")
+    row = cursor.fetchone()
+    if row and row[0]:
+        return row[0].strip()
+    return os.getenv("MRKT_TOKEN", "").strip()
+
+
+def set_mrkt_token(token: str) -> None:
+    cursor.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('MRKT_TOKEN', ?)",
+        (token.strip(),),
+    )
+    conn.commit()
+
+
+# ================= استخراج بيانات الهدية من t.me/nft/ =================
+GIFT_LINK_PATTERN = re.compile(
+    r"(?:https?://)?t\.me/nft/([A-Za-z0-9_]+)-(\d+)",
+    re.IGNORECASE,
+)
+
+# تخزين مؤقت لبيانات الهدايا لاستخدامها عند الضغط على الأزرار
+GIFT_CACHE: dict[str, dict] = {}
+
+
+def split_camel_case(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", " ", name).strip()
+
+
+async def fetch_gift_attributes(slug: str, num: str) -> dict:
+    collection_name = split_camel_case(slug)
+    url = f"https://t.me/nft/{slug}-{num}"
+    data = {
+        "slug": slug,
+        "collection": collection_name,
+        "number": num,
+        "url": url,
+        "model": None,
+        "backdrop": None,
+        "symbol": None,
+    }
+
+    try:
+        async with aiohttp.ClientSession(
+            headers={"User-Agent": "Mozilla/5.0"}
+        ) as session:
+            async with session.get(url, timeout=10) as resp:
+                if resp.status != 200:
+                    return data
                 html = await resp.text()
-                soup = BeautifulSoup(html, "html.parser")
-                price_tag = soup.find("div", class_="table-cell-value tm-value icon-before icon-ton")
-                status_tag = soup.find("span", class_="tm-section-header-status")
-                price = price_tag.text.strip() if price_tag else "غير معروض للبيع حالياً"
-                status = status_tag.text.strip() if status_tag else "مملوك / غير متاح"
-                return (
-                    f"🏷 **المقتنى:** `@{clean}`\n"
-                    f"📊 **الحالة:** {status}\n"
-                    f"💎 **أقل سعر / كويك سيل:** `{price} TON`"
-                )
-    return "❌ تعذر جلب بيانات المقتنى، تأكد من صحة الرابط أو اليوزر."
+
+        soup = BeautifulSoup(html, "html.parser")
+
+        # محاولة استخراج السمات من جداول أو صفوف صفحة الهدية
+        for row in soup.find_all(["tr", "div", "p"]):
+            text = " ".join(unescape(row.get_text(" ")).split())
+            lower = text.lower()
+            if "model" in lower and not data["model"]:
+                parts = text.split(":", 1)
+                if len(parts) == 2:
+                    data["model"] = parts[1].strip()
+            elif "backdrop" in lower and not data["backdrop"]:
+                parts = text.split(":", 1)
+                if len(parts) == 2:
+                    data["backdrop"] = parts[1].strip()
+            elif "symbol" in lower and not data["symbol"]:
+                parts = text.split(":", 1)
+                if len(parts) == 2:
+                    data["symbol"] = parts[1].strip()
+
+        # احتياطي من وصف الميتا في حال عدم ظهور الجداول
+        if not data["model"] or not data["backdrop"]:
+            og_desc = soup.find("meta", property="og:description")
+            if og_desc and og_desc.get("content"):
+                desc = unescape(og_desc["content"])
+                m_model = re.search(r"Model:\s*([^,\n]+)", desc, re.I)
+                m_back = re.search(r"Backdrop:\s*([^,\n]+)", desc, re.I)
+                m_sym = re.search(r"Symbol:\s*([^,\n]+)", desc, re.I)
+                if m_model and not data["model"]:
+                    data["model"] = m_model.group(1).strip()
+                if m_back and not data["backdrop"]:
+                    data["backdrop"] = m_back.group(1).strip()
+                if m_sym and not data["symbol"]:
+                    data["symbol"] = m_sym.group(1).strip()
+
+    except Exception as e:
+        logging.warning(f"تعذر قراءة سمات الهدية {slug}-{num}: {e}")
+
+    return data
 
 
-@dp.message(Command("start"), F.chat.type == "private")
-async def start_private(message: types.Message):
-    me = await bot.get_me()
-    kb = InlineKeyboardMarkup(
+# ================= جلب أسعار Quick Sell و Floor من MRKT =================
+async def query_mrkt_gifts(gift_info: dict, mode: str) -> dict:
+    token = get_mrkt_token()
+    if not token:
+        return {
+            "error": (
+                "لم يتم ضبط توكن MRKT بعد.\n"
+                "أرسله للمالك أو استخدم الأمر `/setmrkt <التوكن>` من لوحة الأدمن."
+            )
+        }
+
+    headers = {
+        "Authorization": token,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0",
+    }
+
+    payload: dict = {
+        "collectionNames": [gift_info["collection"]],
+        "count": 20,
+        "offset": 0,
+        "ordering": "Price",
+        "lowToHigh": True,
+    }
+
+    if mode in ("both", "model") and gift_info.get("model"):
+        payload["models"] = [gift_info["model"]]
+    if mode in ("both", "backdrop") and gift_info.get("backdrop"):
+        payload["backdrops"] = [gift_info["backdrop"]]
+
+    endpoints = [
+        f"{MRKT_API_BASE}/gifts/saling",
+        f"{MRKT_API_BASE}/gifts/listings",
+        f"{MRKT_API_BASE}/gifts",
+    ]
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for endpoint in endpoints:
+            try:
+                async with session.post(endpoint, json=payload, timeout=12) as resp:
+                    if resp.status == 401:
+                        return {
+                            "error": "انتهت صلاحية توكن MRKT (401). حدّثه عبر `/setmrkt <التوكن>`."
+                        }
+                    if resp.status == 404:
+                        continue
+                    if resp.status != 200:
+                        return {
+                            "error": f"تعذر جلب البيانات من MRKT (رمز الحالة: {resp.status})."
+                        }
+
+                    data = await resp.json()
+                    items = (
+                        data
+                        if isinstance(data, list)
+                        else data.get("gifts")
+                        or data.get("items")
+                        or data.get("data")
+                        or []
+                    )
+
+                    quick_sell_raw = None
+                    floor_raw = None
+
+                    if isinstance(data, dict):
+                        quick_sell_raw = (
+                            data.get("quickSellPrice")
+                            or data.get("quick_sell_price")
+                            or data.get("instantSellPrice")
+                        )
+
+                    if items and isinstance(items, list):
+                        first = items[0]
+                        if not quick_sell_raw:
+                            quick_sell_raw = (
+                                first.get("quickSellPrice")
+                                or first.get("quick_sell_price")
+                                or first.get("instantSellPrice")
+                            )
+                        floor_raw = (
+                            first.get("salePrice")
+                            or first.get("price")
+                            or first.get("floorPrice")
+                        )
+
+                    def to_ton(val):
+                        if val is None:
+                            return None
+                        num_val = float(val)
+                        # إذا كانت القيمة بالنانو تون (أكبر من 100000) نحولها إلى TON
+                        return num_val / 1e9 if num_val > 100000 else num_val
+
+                    return {
+                        "quick_sell_ton": to_ton(quick_sell_raw),
+                        "floor_ton": to_ton(floor_raw),
+                        "count": len(items) if isinstance(items, list) else 0,
+                    }
+            except Exception as e:
+                logging.error(f"خطأ في الاتصال بـ MRKT ({endpoint}): {e}")
+
+    return {"error": "تعذر الوصول إلى نقطة البيع في MRKT حالياً."}
+
+
+# ================= لوحات الأزرار =================
+def build_gift_keyboard(cache_key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="💎 سعر TON الآن", callback_data="price_ton"),
-                InlineKeyboardButton(text="₿ سعر Bitcoin الآن", callback_data="price_btc"),
+                InlineKeyboardButton(
+                    text="نفس النموذج والخلفية 🎨🧬",
+                    callback_data=f"mrkt:both:{cache_key}",
+                )
             ],
-            [InlineKeyboardButton(text="🏷 تسعير مقتنى (Quick Sell)", callback_data="ask_collectible")],
-            [InlineKeyboardButton(text="🛡 أضفني لحماية مجموعتك", url=f"https://t.me/{me.username}?startgroup=true")],
+            [
+                InlineKeyboardButton(
+                    text="نفس الخلفية فقط 🎨",
+                    callback_data=f"mrkt:backdrop:{cache_key}",
+                ),
+                InlineKeyboardButton(
+                    text="نفس النموذج فقط 🧬",
+                    callback_data=f"mrkt:model:{cache_key}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⚡ كويك هديتي (Quick Sell)",
+                    callback_data=f"mrkt:quicksell:{cache_key}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ إغلاق",
+                    callback_data=f"mrkt:close:{cache_key}",
+                )
+            ],
         ]
     )
+
+
+def build_owner_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="➕ رفع مشرف",
+                    callback_data="owner:add_admin",
+                ),
+                InlineKeyboardButton(
+                    text="➖ إزالة مشرف",
+                    callback_data="owner:remove_admin",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📋 قائمة المشرفين",
+                    callback_data="owner:list_admins",
+                ),
+                InlineKeyboardButton(
+                    text="🔑 حالة توكن MRKT",
+                    callback_data="owner:token_status",
+                ),
+            ],
+        ]
+    )
+
+
+# ================= أوامر المالك ولوحة الأدمن =================
+@router.message(Command("start"))
+async def cmd_start(message: types.Message):
+    role_text = "مالك البوت 👑" if is_owner(message.from_user.id) else (
+        "مشرف في البوت 🛡️" if is_bot_admin(message.from_user.id) else "مستخدم"
+    )
     await message.answer(
-        "أهلاً بك في البوت الشامل!\n\n"
-        "• لمعرفة سعر أي كمية: اكتب مثلاً `10 ton`\n"
-        "• لتسعير يوزر أو رابط مقتنى: أرسل الرابط مباشرة هنا.\n"
-        "• لحماية قروبك: ارفعني مشرفاً في المجموعة.",
-        reply_markup=kb,
+        f"أهلاً بك ({role_text})!\n\n"
+        "أرسل رابط هدية من تليجرام بصيغة:\n"
+        "`https://t.me/nft/GiftName-123`\n\n"
+        "وسأعرض لك تفاصيل الهدية وأجلب لك سعر **Quick Sell** والفلور من متجر **MRKT**.",
         parse_mode="Markdown",
     )
 
 
-@dp.callback_query(F.data.startswith("price_"))
-async def cb_price(callback: types.CallbackQuery):
-    coin = "the-open-network" if callback.data == "price_ton" else "bitcoin"
-    name = "TON" if coin == "the-open-network" else "Bitcoin"
-    usd, sar = await get_crypto_price(coin, 1)
-    if usd:
-        await callback.message.answer(
-            f"💰 **سعر 1 {name} الآن:**\n🇺🇸 `{usd:,.2f} USD`\n🇸🇦 `{sar:,.2f} SAR`",
+@router.message(Command("admin"))
+async def cmd_admin_panel(message: types.Message):
+    if not is_owner(message.from_user.id):
+        await message.answer("⛔ هذه اللوحة خاصة بصاحب البوت فقط.")
+        return
+
+    admins = get_bot_admins()
+    token_set = "✅ مضبوط" if get_mrkt_token() else "❌ غير مضبوط"
+    await message.answer(
+        "👑 **لوحة الأدمن الخاصة بك**\n\n"
+        f"• عدد المشرفين المرفوعين: `{len(admins)}`\n"
+        f"• حالة توكن MRKT: {token_set}\n"
+        "• لتحديث التوكن: `/setmrkt <التوكن>`",
+        parse_mode="Markdown",
+        reply_markup=build_owner_keyboard(),
+    )
+
+
+@router.message(Command("addadmin"))
+async def cmd_add_admin(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+
+    target_id = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    else:
+        parts = message.text.split()
+        if len(parts) > 1 and parts[1].isdigit():
+            target_id = int(parts[1])
+
+    if not target_id:
+        await message.answer("اكتب `/addadmin 123456789` أو رد على رسالة الشخص بالأمر `/addadmin`.", parse_mode="Markdown")
+        return
+
+    if add_bot_admin(target_id):
+        await message.answer(f"✅ تم رفع المستخدم `{target_id}` كمشرف في البوت.", parse_mode="Markdown")
+    else:
+        await message.answer("هذا المستخدم هو المالك بالفعل.")
+
+
+@router.message(Command("deladmin"))
+async def cmd_del_admin(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+
+    target_id = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    else:
+        parts = message.text.split()
+        if len(parts) > 1 and parts[1].isdigit():
+            target_id = int(parts[1])
+
+    if not target_id:
+        await message.answer("اكتب `/deladmin 123456789` أو رد على رسالة الشخص بالأمر `/deladmin`.", parse_mode="Markdown")
+        return
+
+    remove_bot_admin(target_id)
+    await message.answer(f"🗑️ تمت إزالة صلاحية الإشراف عن `{target_id}`.", parse_mode="Markdown")
+
+
+@router.message(Command("setmrkt"))
+async def cmd_set_mrkt(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("الاستخدام الصحيح:\n`/setmrkt <Authorization_Token>`", parse_mode="Markdown")
+        return
+
+    set_mrkt_token(parts[1].strip())
+    # حذف رسالة التوكن من الدردشة لحماية الخصوصية إن أمكن
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+    await message.answer("✅ تم حفظ توكن MRKT بنجاح في قاعدة البيانات.")
+
+
+@router.callback_query(F.data.startswith("owner:"))
+async def handle_owner_callbacks(callback: types.CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        await callback.answer("⛔ هذا القسم مخصص للمالك فقط.", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+
+    if action == "add_admin":
+        await callback.message.edit_text(
+            "➕ **رفع مشرف جديد**\n\n"
+            "أرسل: `/addadmin USER_ID`\n"
+            "أو رد على رسالة الشخص المراد رفعه بالأمر `/addadmin`.",
             parse_mode="Markdown",
+            reply_markup=build_owner_keyboard(),
         )
+    elif action == "remove_admin":
+        admins = get_bot_admins()
+        if not admins:
+            await callback.answer("لا يوجد مشرفون مرفوعون حالياً.", show_alert=True)
+            return
+        buttons = [
+            [InlineKeyboardButton(text=f"❌ إزالة {uid}", callback_data=f"owner:del_uid:{uid}")]
+            for uid in admins
+        ]
+        buttons.append([InlineKeyboardButton(text="⬅️ رجوع", callback_data="owner:back")])
+        await callback.message.edit_text(
+            "اختر المشرف لإزالة صلاحيته:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+    elif action.startswith("del_uid:"):
+        uid = int(action.split(":", 1)[1])
+        remove_bot_admin(uid)
+        await callback.answer(f"تمت إزالة {uid}", show_alert=True)
+        admins = get_bot_admins()
+        if not admins:
+            await callback.message.edit_text(
+                "تمت الإزالة ولا يوجد مشرفون متبقون.",
+                reply_markup=build_owner_keyboard(),
+            )
+        else:
+            buttons = [
+                [InlineKeyboardButton(text=f"❌ إزالة {u}", callback_data=f"owner:del_uid:{u}")]
+                for u in admins
+            ]
+            buttons.append([InlineKeyboardButton(text="⬅️ رجوع", callback_data="owner:back")])
+            await callback.message.edit_text(
+                "اختر المشرف لإزالة صلاحيته:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+            )
+    elif action == "list_admins":
+        admins = get_bot_admins()
+        text = (
+            "📋 **قائمة المشرفين:**\n" + "\n".join(f"• `{u}`" for u in admins)
+            if admins
+            else "لا يوجد مشرفون مرفوعون حالياً."
+        )
+        await callback.message.edit_text(text, parse_mode="Markdown", reply_markup=build_owner_keyboard())
+    elif action == "token_status":
+        token = get_mrkt_token()
+        status = f"✅ مضبوط (`{token[:12]}...`)" if token else "❌ غير مضبوط"
+        await callback.message.edit_text(
+            f"🔑 **حالة توكن MRKT:** {status}\n\nلتحديثه أرسل:\n`/setmrkt <التوكن>`",
+            parse_mode="Markdown",
+            reply_markup=build_owner_keyboard(),
+        )
+    elif action == "back":
+        admins = get_bot_admins()
+        token_set = "✅ مضبوط" if get_mrkt_token() else "❌ غير مضبوط"
+        await callback.message.edit_text(
+            "👑 **لوحة الأدمن الخاصة بك**\n\n"
+            f"• عدد المشرفين المرفوعين: `{len(admins)}`\n"
+            f"• حالة توكن MRKT: {token_set}",
+            parse_mode="Markdown",
+            reply_markup=build_owner_keyboard(),
+        )
+
     await callback.answer()
 
 
-@dp.callback_query(F.data == "ask_collectible")
-async def cb_collectible(callback: types.CallbackQuery):
-    await callback.message.answer("أرسل الآن يوزر المقتنى (مثال: `@vip`) أو رابط الهدية لفحص سعره:")
-    await callback.answer()
+# ================= معالج روابط الهدايا فقط (t.me/nft/...) =================
+@router.message(F.text.regexp(GIFT_LINK_PATTERN))
+async def handle_gift_link(message: types.Message):
+    match = GIFT_LINK_PATTERN.search(message.text or "")
+    if not match:
+        return
+
+    slug, num = match.group(1), match.group(2)
+    gift_info = await fetch_gift_attributes(slug, num)
+
+    cache_key = f"{slug}_{num}_{message.message_id}"
+    GIFT_CACHE[cache_key] = gift_info
+
+    lines = [
+        f"🎁 [{gift_info['collection']} #{gift_info['number']}]({gift_info['url']})",
+        f"🧬 **النموذج:** {gift_info['model'] or 'غير متوفر'}",
+        f"🎨 **الخلفية:** {gift_info['backdrop'] or 'غير متوفرة'}",
+    ]
+    if gift_info.get("symbol"):
+        lines.append(f"✨ **النقش:** {gift_info['symbol']}")
+
+    lines.append("\n🔍 اختر ماذا أجلب لك من ماركت **MRKT** الآن:")
+
+    await message.reply(
+        "\n".join(lines),
+        parse_mode="Markdown",
+        disable_web_page_preview=True,
+        reply_markup=build_gift_keyboard(cache_key),
+    )
 
 
-async def is_admin(message: types.Message) -> bool:
-    if message.from_user.id == BOT_OWNER_ID:
-        return True
-    chat_admins = await bot.get_chat_administrators(message.chat.id)
-    tg_admin_ids = [admin.user.id for admin in chat_admins]
-    return message.from_user.id in tg_admin_ids or message.from_user.id in group_admins.get(message.chat.id, set())
+@router.callback_query(F.data.startswith("mrkt:"))
+async def handle_mrkt_callbacks(callback: types.CallbackQuery):
+    _, mode, cache_key = callback.data.split(":", 2)
+
+    if mode == "close":
+        GIFT_CACHE.pop(cache_key, None)
+        await callback.message.delete()
+        await callback.answer()
+        return
+
+    gift_info = GIFT_CACHE.get(cache_key)
+    if not gift_info:
+        await callback.answer("انتهت صلاحية الجلسة، أعد إرسال رابط الهدية.", show_alert=True)
+        return
+
+    await callback.answer("⏳ جاري جلب البيانات من MRKT...")
+    res = await query_mrkt_gifts(gift_info, mode)
+
+    if "error" in res:
+        await callback.message.answer(f"⚠️ {res['error']}", parse_mode="Markdown")
+        return
+
+    mode_labels = {
+        "both": "نفس النموذج والخلفية 🎨🧬",
+        "backdrop": "نفس الخلفية فقط 🎨",
+        "model": "نفس النموذج فقط 🧬",
+        "quicksell": "كويك هديتي (Quick Sell) ⚡",
+    }
+
+    lines = [
+        f"🎁 **{gift_info['collection']} #{gift_info['number']}** — {mode_labels.get(mode, mode)}",
+        "🏪 **المتجر:** MRKT",
+    ]
+
+    if res.get("quick_sell_ton") is not None:
+        lines.append(f"⚡ **سعر Quick Sell:** `{res['quick_sell_ton']:.2f} TON`")
+    else:
+        lines.append("⚡ **سعر Quick Sell:** غير متاح حالياً")
+
+    if res.get("floor_ton") is not None:
+        lines.append(f"📉 **أقل سعر معروض (Floor):** `{res['floor_ton']:.2f} TON`")
+
+    await callback.message.answer("\n".join(lines), parse_mode="Markdown")
 
 
-@dp.message(F.chat.type.in_({"group", "supergroup"}))
-async def group_handler(message: types.Message):
-    chat_id = message.chat.id
-    config = get_group_config(chat_id)
-    text = message.text or message.caption or ""
-    user_is_admin = await is_admin(message)
-
-    if not user_is_admin:
-        if len(text) > 2500:
-            await message.delete()
-            return
-        if config["lock_links"] and re.search(r"(https?://|t\.me/|www\.)", text, re.IGNORECASE):
-            await message.delete()
-            await message.answer(
-                f"⚠️ عذراً {message.from_user.mention_html()}، الروابط ممنوعة هنا!",
-                parse_mode="HTML",
-            )
-            return
-        if config["lock_forwards"] and message.forward_date:
-            await message.delete()
-            return
-
-    if user_is_admin:
-        if text == "قفل الروابط":
-            config["lock_links"] = True
-            await message.reply("🔒 تم قفل الروابط بنجاح.")
-        elif text == "فتح الروابط":
-            config["lock_links"] = False
-            await message.reply("🔓 تم فتح الروابط.")
-        elif text == "قفل التوجيه":
-            config["lock_forwards"] = True
-            await message.reply("🔒 تم قفل التوجيه بنجاح.")
-        elif text == "فتح التوجيه":
-            config["lock_forwards"] = False
-            await message.reply("🔓 تم فتح التوجيه.")
-        elif text == "رفع مشرف" and message.reply_to_message:
-            target_id = message.reply_to_message.from_user.id
-            group_admins[chat_id].add(target_id)
-            await message.reply("✅ تم رفع العضو مشرفاً في البوت.")
-        elif text == "كتم" and message.reply_to_message:
-            target_id = message.reply_to_message.from_user.id
-            await bot.restrict_chat_member(
-                chat_id, target_id, permissions=ChatPermissions(can_send_messages=False)
-            )
-            await message.reply("🔇 تم كتم العضو بنجاح.")
-
-    await handle_queries(message, text)
-
-
-@dp.message(F.chat.type == "private")
-async def private_text_handler(message: types.Message):
-    await handle_queries(message, message.text or "")
-
-
-async def handle_queries(message: types.Message, text: str):
-    ton_match = re.match(r"^(\d+(?:\.\d+)?)\s*ton$", text.strip(), re.IGNORECASE)
-    if ton_match or text.strip() in ["سعر تون", "ton"]:
-        amount = float(ton_match.group(1)) if ton_match else 1.0
-        usd, sar = await get_crypto_price("the-open-network", amount)
-        if usd:
-            await message.reply(
-                f"💎 **قيمة {amount:g} TON:**\n🇺🇸 `{usd:,.2f} USD`\n🇸🇦 `{sar:,.2f} SAR`",
-                parse_mode="Markdown",
-            )
-    elif text.startswith("تسعير ") or (
-        message.chat.type == "private" and (text.startswith("@") or "t.me/" in text)
-    ):
-        target = text.replace("تسعير ", "").strip()
-        wait_msg = await message.reply("⏳ جاري فحص سعر المقتنى...")
-        result = await check_collectible_price(target)
-        await wait_msg.edit_text(result, parse_mode="Markdown")
-
-
-async def main():
-    print("البوت يعمل الآن بنجاح...")
-    await dp.start_polling(bot)
-
-
+# ================= خادم الويب لـ Render =================
 async def health_check(request):
     return web.Response(text="Bot is running!")
 
@@ -209,7 +601,7 @@ async def start_web_server():
 
 async def main():
     await start_web_server()
-    print("البوت يعمل الآن بنجاح...")
+    logging.info("البوت يعمل الآن بنجاح...")
     await dp.start_polling(bot)
 
 
