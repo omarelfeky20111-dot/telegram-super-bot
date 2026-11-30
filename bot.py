@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import os
 import re
 import aiohttp
+from aiohttp import web
 from bs4 import BeautifulSoup
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
@@ -187,6 +189,26 @@ async def handle_queries(message: types.Message, text: str):
 
 
 async def main():
+    print("البوت يعمل الآن بنجاح...")
+    await dp.start_polling(bot)
+
+
+async def health_check(request):
+    return web.Response(text="Bot is running!")
+
+
+async def start_web_server():
+    port = int(os.getenv("PORT", 8080))
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def main():
+    await start_web_server()
     print("البوت يعمل الآن بنجاح...")
     await dp.start_polling(bot)
 
