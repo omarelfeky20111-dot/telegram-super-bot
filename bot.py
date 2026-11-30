@@ -18,7 +18,10 @@ from bs4 import BeautifulSoup
 import yt_dlp
 
 # ================= الإعدادات الأساسية =================
-API_TOKEN = os.getenv("BOT_TOKEN", "9278625445:AAHJ0FfYxGHLUWOIBHJOyPQqvZ7CIFnQjUI")
+API_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+if not API_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is not set.")
+
 BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "570771969"))
 MRKT_API_BASE = "https://api.tgmrkt.io/api/v1"
 BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/price?symbol=TONUSDT"
@@ -472,7 +475,18 @@ async def handle_yt_audio(message: types.Message):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-# ================= أمر إعداد التوكن للمالك =================
+# ================= أوامر البدء وإعداد التوكن =================
+@router.message(Command("start"))
+async def cmd_start(message: types.Message):
+    await message.reply(
+        "👋 أهلاً بك! البوت جاهز ويعمل.\n\n"
+        "• **الصرف:** اكتب `صرف 100 دولار` أو `1g` / `1s` / `1as` / `1m`\n"
+        "• **الصوتيات:** اكتب `يوت` متبوعاً باسم الأغنية\n"
+        "• **الهدايا والكويك:** أرسل رابط هدية `t.me/nft/...` أو اكتب `كويك` مع الرابط",
+        parse_mode="Markdown",
+    )
+
+
 @router.message(Command("setmrkt"))
 async def cmd_set_mrkt(message: types.Message):
     if not is_owner(message.from_user.id):
