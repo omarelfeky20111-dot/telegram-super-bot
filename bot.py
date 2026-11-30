@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup
 import yt_dlp
 
 # ================= الإعدادات الأساسية =================
-API_TOKEN = os.getenv("BOT_TOKEN", "9278625445:AAGeNwJgf9WYAJmq-voRkGlwz3QPJHWwFqk")
+API_TOKEN = os.getenv("BOT_TOKEN", "9278625445:AAHJ0FfYxGHLUWOIBHJOyPQqvZ7CIFnQjUI")
 BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "570771969"))
 MRKT_API_BASE = "https://api.tgmrkt.io/api/v1"
 BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/price?symbol=TONUSDT"
