@@ -1,21 +1,28 @@
 import asyncio
+import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
+import tempfile
+from datetime import datetime, timezone
 from html import unescape
 
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router, types
 from aiogram.filters import Command
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from bs4 import BeautifulSoup
+import yt_dlp
 
 # ================= الإعدادات الأساسية =================
 API_TOKEN = os.getenv("BOT_TOKEN", "9278625445:AAGeNwJgf9WYAJmq-voRkGlwz3QPJHWwFqk")
 BOT_OWNER_ID = int(os.getenv("BOT_OWNER_ID", "570771969"))
 MRKT_API_BASE = "https://api.tgmrkt.io/api/v1"
+BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/price?symbol=TONUSDT"
+COINGECKO_TON_URL = "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd"
 
 logging.basicConfig(level=logging.INFO)
 
@@ -28,38 +35,12 @@ dp.include_router(router)
 conn = sqlite3.connect("bot_data.db", check_same_thread=False)
 cursor = conn.cursor()
 
-cursor.execute("CREATE TABLE IF NOT EXISTS bot_admins (user_id INTEGER PRIMARY KEY)")
 cursor.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
 conn.commit()
 
 
 def is_owner(user_id: int) -> bool:
     return user_id == BOT_OWNER_ID
-
-
-def is_bot_admin(user_id: int) -> bool:
-    if is_owner(user_id):
-        return True
-    cursor.execute("SELECT 1 FROM bot_admins WHERE user_id = ?", (user_id,))
-    return cursor.fetchone() is not None
-
-
-def add_bot_admin(user_id: int) -> bool:
-    if is_owner(user_id):
-        return False
-    cursor.execute("INSERT OR IGNORE INTO bot_admins (user_id) VALUES (?)", (user_id,))
-    conn.commit()
-    return True
-
-
-def remove_bot_admin(user_id: int) -> None:
-    cursor.execute("DELETE FROM bot_admins WHERE user_id = ?", (user_id,))
-    conn.commit()
-
-
-def get_bot_admins() -> list[int]:
-    cursor.execute("SELECT user_id FROM bot_admins")
-    return [row[0] for row in cursor.fetchall()]
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -78,27 +59,49 @@ def set_setting(key: str, value: str) -> None:
     conn.commit()
 
 
-# ================= أسعار العملات وحاسبة الصرف =================
-async def get_rates() -> dict:
-    ton_usd = 5.20  # قيمة احتياطية إذا تعذر الاتصال
-    try:
-        url = "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd"
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=6) as resp:
+# ================= تحديث تلقائي لسعر TON من Binance =================
+LAST_KNOWN_TON_USD = 0.97
+
+
+async def fetch_live_ton_usd() -> tuple[float, str]:
+    global LAST_KNOWN_TON_USD
+    timeout = aiohttp.ClientTimeout(total=5)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        try:
+            async with session.get(BINANCE_TICKER_URL) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    ton_usd = float(data["the-open-network"]["usd"])
-    except Exception:
-        pass
+                    price = float(data["price"])
+                    if price > 0:
+                        LAST_KNOWN_TON_USD = price
+                        return price, "Binance (مباشر)"
+        except Exception as e:
+            logging.warning(f"Binance fetch failed: {e}")
 
-    star_usd = float(get_setting("STAR_USD", "0.013"))  # سعر السحب التقديري للنجمة
-    sar_rate = 3.75
-    egp_rate = 50.0
+        try:
+            async with session.get(COINGECKO_TON_URL) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    price = float(data["the-open-network"]["usd"])
+                    if price > 0:
+                        LAST_KNOWN_TON_USD = price
+                        return price, "CoinGecko (احتياطي تلقائي)"
+        except Exception as e:
+            logging.warning(f"CoinGecko fallback failed: {e}")
+
+    return LAST_KNOWN_TON_USD, "آخر سعر محفوظ تلقائياً"
+
+
+async def get_crypto_rates() -> dict:
+    ton_usd, source = await fetch_live_ton_usd()
+    star_usd = float(get_setting("STAR_USD", "0.013"))
+    updated_at = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
     return {
         "ton_usd": ton_usd,
         "star_usd": star_usd,
-        "sar": sar_rate,
-        "egp": egp_rate,
+        "source": source,
+        "updated_at": updated_at,
     }
 
 
@@ -106,38 +109,30 @@ def format_exchange_result(amount: float, currency: str, rates: dict) -> str:
     ton_usd = rates["ton_usd"]
     star_usd = rates["star_usd"]
 
-    if currency in ("usd", "دولار", "$"):
+    if currency in ("usd", "usdt", "دولار", "$"):
         usd = amount
     elif currency in ("ton", "gram", "جرام", "تون", "g"):
         usd = amount * ton_usd
     elif currency in ("stars", "star", "نجمة", "نجوم", "s"):
         usd = amount * star_usd
-    elif currency in ("sar", "ريال"):
-        usd = amount / rates["sar"]
-    elif currency in ("egp", "جنيه"):
-        usd = amount / rates["egp"]
     else:
-        return "❌ العملة غير معروفة. جرب: `دولار`، `جرام`، `نجوم`، `ريال`، `جنيه`."
+        return "❌ العملة غير مدعومة. استخدم: `دولار` أو `جرام` أو `نجوم`."
 
     ton_val = usd / ton_usd if ton_usd else 0
     stars_val = usd / star_usd if star_usd else 0
-    sar_val = usd * rates["sar"]
-    egp_val = usd * rates["egp"]
 
     return (
-        f"💱 **حاسبة الصرف الفورية** (`{amount:g}`)\n"
+        f"💱 **حاسبة الصرف التلقائية** (`{amount:g}`)\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"💎 **TON / جرام:** `{ton_val:,.4f}`\n"
-        f"💵 **دولار (USD):** `${usd:,.2f}`\n"
+        f"💵 **دولار (USD / USDT):** `${usd:,.2f}`\n"
         f"⭐ **نجوم تليجرام:** `{stars_val:,.0f}` نجمة\n"
-        f"🇸🇦 **ريال سعودي:** `{sar_val:,.2f}` ر.س\n"
-        f"🇪🇬 **جنيه مصري:** `{egp_val:,.2f}` ج.م\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📊 سعر الجرام الحالي: `${ton_usd:.2f}`"
+        f"📊 سعر TON: `${ton_usd:.4f}` ({rates['source']})\n"
+        f"🕒 التحديث: `{rates['updated_at']}`"
     )
 
 
-# اختصارات سريعة: 1as · 1m · 1g · 1s
 SHORTCUT_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)\s*(as|m|g|s)$", re.IGNORECASE)
 
 
@@ -148,7 +143,7 @@ async def handle_shortcuts(message: types.Message):
         return
     amount = float(m.group(1))
     code = m.group(2).lower()
-    rates = await get_rates()
+    rates = await get_crypto_rates()
 
     if code == "g":
         await message.reply(format_exchange_result(amount, "ton", rates), parse_mode="Markdown")
@@ -157,10 +152,10 @@ async def handle_shortcuts(message: types.Message):
     elif code in ("as", "m"):
         usd = amount * rates["ton_usd"]
         await message.reply(
-            f"📌 **اختصار السوق ({amount:g}{code.upper()})**\n"
-            f"• القيمة بالجرام: `{amount:g} TON`\n"
-            f"• المقابل بالدولار: `${usd:,.2f}`\n"
-            f"• المقابل بالنجوم: `{(usd / rates['star_usd']):,.0f} ⭐`",
+            f"📌 **اختصار ({amount:g}{code.upper()})**\n"
+            f"• الجرام (TON): `{amount:g}`\n"
+            f"• الدولار ({rates['source']}): `${usd:,.2f}`\n"
+            f"• النجوم: `{(usd / rates['star_usd']):,.0f} ⭐`",
             parse_mode="Markdown",
         )
 
@@ -172,30 +167,11 @@ async def handle_exchange_cmd(message: types.Message):
         return
     amount = float(m.group(1))
     curr = m.group(2).strip().lower()
-    rates = await get_rates()
+    rates = await get_crypto_rates()
     await message.reply(format_exchange_result(amount, curr, rates), parse_mode="Markdown")
 
 
-@router.message(F.text.regexp(r"^سحب\s+(\d+)\s*(?:نجمة|نجوم)?$"))
-async def handle_withdraw_stars(message: types.Message):
-    m = re.match(r"^سحب\s+(\d+)\s*(?:نجمة|نجوم)?$", (message.text or "").strip())
-    if not m:
-        return
-    stars = int(m.group(1))
-    rates = await get_rates()
-    net_usd = stars * rates["star_usd"]
-    net_ton = net_usd / rates["ton_usd"]
-    await message.reply(
-        f"⭐ **حاسبة سحب النجوم ({stars:,} نجمة)**\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"💎 **صافي السحب بالجرام:** `{net_ton:,.4f} TON`\n"
-        f"💵 **صافي السحب بالدولار:** `${net_usd:,.2f}`\n"
-        f"🇸🇦 **بالريال السعودي:** `{(net_usd * rates['sar']):,.2f}` ر.س",
-        parse_mode="Markdown",
-    )
-
-
-# ================= استخراج بيانات الهدية وجلب الأسعار =================
+# ================= الهدايا وكويك MRKT =================
 GIFT_LINK_PATTERN = re.compile(r"(?:https?://)?t\.me/nft/([A-Za-z0-9_]+)-(\d+)", re.IGNORECASE)
 GIFT_CACHE: dict[str, dict] = {}
 
@@ -241,54 +217,65 @@ async def fetch_gift_attributes(slug: str, num: str) -> dict:
 async def query_mrkt_gifts(gift_info: dict, mode: str) -> dict:
     token = get_setting("MRKT_TOKEN")
     if not token:
-        return {"error": "لم يتم ضبط توكن MRKT بعد. أرسل `/setmrkt <التوكن>` من حساب المالك."}
+        return {"error": "توكن MRKT غير مضبوط. أرسل `/setmrkt <التوكن>`."}
 
     headers = {
         "Authorization": token,
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0",
+        "Origin": "https://tgmrkt.io",
+        "Referer": "https://tgmrkt.io/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    payload: dict = {
-        "collectionNames": [gift_info["collection"]],
-        "count": 20,
-        "offset": 0,
-        "ordering": "Price",
-        "lowToHigh": True,
-    }
-    if mode in ("both", "model") and gift_info.get("model"):
-        payload["models"] = [gift_info["model"]]
-    if mode in ("both", "backdrop") and gift_info.get("backdrop"):
-        payload["backdrops"] = [gift_info["backdrop"]]
 
     endpoints = [
-        f"{MRKT_API_BASE}/gifts/saling",
-        f"{MRKT_API_BASE}/gifts/listings",
-        f"{MRKT_API_BASE}/gifts",
+        ("POST", f"{MRKT_API_BASE}/gifts/saling", {
+            "collectionNames": [gift_info["collection"]],
+            "count": 20,
+            "offset": 0,
+            "ordering": "Price",
+            "lowToHigh": True,
+        }),
+        ("POST", f"{MRKT_API_BASE}/gifts/quick-sell", {
+            "collectionName": gift_info["collection"],
+            "giftNumber": int(gift_info["number"]),
+        }),
+        ("GET", f"{MRKT_API_BASE}/gifts/{gift_info['slug']}-{gift_info['number']}", None),
     ]
-    async with aiohttp.ClientSession(headers=headers) as session:
-        for endpoint in endpoints:
-            try:
-                async with session.post(endpoint, json=payload, timeout=12) as resp:
-                    if resp.status == 401:
-                        return {"error": "انتهت صلاحية توكن MRKT (401). حدّثه عبر `/setmrkt <التوكن>`."}
-                    if resp.status == 404:
-                        continue
-                    if resp.status != 200:
-                        return {"error": f"تعذر جلب البيانات من MRKT (رمز الحالة: {resp.status})."}
 
-                    data = await resp.json()
-                    items = (
-                        data if isinstance(data, list)
-                        else data.get("gifts") or data.get("items") or data.get("data") or []
-                    )
-                    quick_sell_raw = data.get("quickSellPrice") if isinstance(data, dict) else None
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for method, endpoint, payload in endpoints:
+            try:
+                if method == "POST":
+                    async with session.post(endpoint, json=payload, timeout=12) as resp:
+                        body_text = await resp.text()
+                else:
+                    async with session.get(endpoint, timeout=12) as resp:
+                        body_text = await resp.text()
+
+                logging.info(f"MRKT [{method} {endpoint}] -> status={resp.status} body={body_text[:250]}")
+
+                if resp.status == 401:
+                    return {"error": "التوكن غير مقبول أو منتهي (401). حدّثه عبر `/setmrkt <التوكن>`."}
+                if resp.status in (400, 403, 404, 405):
+                    continue
+                if resp.status == 200:
+                    data = json.loads(body_text)
+                    quick_sell_raw = None
                     floor_raw = None
-                    if items and isinstance(items, list):
-                        first = items[0]
-                        if not quick_sell_raw:
-                            quick_sell_raw = first.get("quickSellPrice") or first.get("instantSellPrice")
-                        floor_raw = first.get("salePrice") or first.get("price") or first.get("floorPrice")
+
+                    if isinstance(data, dict):
+                        quick_sell_raw = (
+                            data.get("quickSellPrice")
+                            or data.get("quick_sell_price")
+                            or data.get("instantSellPrice")
+                            or data.get("price")
+                        )
+                        items = data.get("gifts") or data.get("items") or data.get("data") or []
+                        if items and isinstance(items, list):
+                            first = items[0]
+                            quick_sell_raw = quick_sell_raw or first.get("quickSellPrice") or first.get("instantSellPrice")
+                            floor_raw = first.get("salePrice") or first.get("price") or first.get("floorPrice")
 
                     def to_ton(val):
                         if val is None:
@@ -303,7 +290,7 @@ async def query_mrkt_gifts(gift_info: dict, mode: str) -> dict:
             except Exception as e:
                 logging.error(f"MRKT error ({endpoint}): {e}")
 
-    return {"error": "تعذر الوصول إلى نقطة البيع في MRKT حالياً."}
+    return {"error": "لم يرجع MRKT سعراً للمسارات الحالية."}
 
 
 def build_gift_keyboard(cache_key: str) -> InlineKeyboardMarkup:
@@ -320,18 +307,15 @@ def build_gift_keyboard(cache_key: str) -> InlineKeyboardMarkup:
     )
 
 
-# أمر: كويك + رابط أو عدة روابط
 @router.message(F.text.startswith("كويك"))
 async def handle_quick_command(message: types.Message):
     links = GIFT_LINK_PATTERN.findall(message.text or "")
     if not links:
-        await message.reply("أرسل: `كويك` متبوعاً برابط هدية أو عدة روابط (سطر لكل رابط).", parse_mode="Markdown")
+        await message.reply("أرسل: `كويك` متبوعاً برابط هدية أو عدة روابط.", parse_mode="Markdown")
         return
 
-    wait_msg = await message.reply("⚡ جاري حساب البيع الفوري (Quick Sell) من MRKT...")
-    total_qs = 0.0
-    lines = ["⚡ **تقرير البيع الفوري (MRKT Quick Sell)**\n━━━━━━━━━━━━━━━━━━"]
-
+    wait_msg = await message.reply("⚡ جاري فحص الكويك من MRKT...")
+    lines = ["⚡ **نتيجة الكويك (MRKT)**\n━━━━━━━━━━━━━━━━━━"]
     for slug, num in links[:15]:
         info = await fetch_gift_attributes(slug, num)
         res = await query_mrkt_gifts(info, "quicksell")
@@ -340,42 +324,35 @@ async def handle_quick_command(message: types.Message):
             break
         qs = res.get("quick_sell_ton")
         fl = res.get("floor_ton")
-        if qs is not None:
-            total_qs += qs
-            lines.append(f"• [{info['collection']} #{num}]({info['url']}) — كويك: `{qs:.2f} TON` | فلور: `{fl:.2f}`" if fl else f"• [{info['collection']} #{num}]({info['url']}) — كويك: `{qs:.2f} TON`")
-        else:
-            lines.append(f"• [{info['collection']} #{num}]({info['url']}) — غير متاح للكويك (فلور: `{fl:.2f}`)" if fl else f"• [{info['collection']} #{num}]({info['url']}) — غير متاح حالياً")
-
-    if len(links) > 1 and total_qs > 0:
-        lines.append(f"━━━━━━━━━━━━━━━━━━\n💰 **المجموع الكلي للكويك:** `{total_qs:.2f} TON`")
+        line = (
+            f"• [{info['collection']} #{num}]({info['url']}) — كويك: `{qs:.2f} TON`"
+            if qs is not None
+            else f"• [{info['collection']} #{num}]({info['url']}) — كويك: `غير متاح`"
+        )
+        if fl is not None:
+            line += f" | فلور: `{fl:.2f} TON`"
+        lines.append(line)
 
     await wait_msg.edit_text("\n".join(lines), parse_mode="Markdown", disable_web_page_preview=True)
 
 
-# معالجة أي رابط هدية مباشر أو مع كلمة حلل / فلور
 @router.message(F.text.regexp(GIFT_LINK_PATTERN))
 async def handle_gift_link(message: types.Message):
     match = GIFT_LINK_PATTERN.search(message.text or "")
     if not match:
         return
-
     slug, num = match.group(1), match.group(2)
     gift_info = await fetch_gift_attributes(slug, num)
     cache_key = f"{slug}_{num}_{message.message_id}"
     GIFT_CACHE[cache_key] = gift_info
 
     lines = [
-        f"🎁 **تحليل الهدية:** [{gift_info['collection']} #{gift_info['number']}]({gift_info['url']})",
+        f"🎁 [{gift_info['collection']} #{gift_info['number']}]({gift_info['url']})",
         f"🧬 **النموذج:** {gift_info['model'] or 'غير متوفر'}",
         f"🎨 **الخلفية:** {gift_info['backdrop'] or 'غير متوفرة'}",
     ]
     if gift_info.get("symbol"):
         lines.append(f"✨ **النقش:** {gift_info['symbol']}")
-
-    lines.append(
-        "\n🏪 **الأسواق المدعومة:** MRKT · Portals · Getgems · Fragment · سوق تليجرام · Tonnel\n"
-        "🔍 اختر نوع التسعير المطلوب:"
-    )
 
     await message.reply(
         "\n".join(lines),
@@ -396,133 +373,106 @@ async def handle_mrkt_callbacks(callback: types.CallbackQuery):
 
     gift_info = GIFT_CACHE.get(cache_key)
     if not gift_info:
-        await callback.answer("انتهت صلاحية الجلسة، أعد إرسال رابط الهدية.", show_alert=True)
+        await callback.answer("أعد إرسال رابط الهدية.", show_alert=True)
         return
 
-    await callback.answer("⏳ جاري جلب الأسعار...")
+    await callback.answer("⏳ جاري جلب السعر من MRKT...")
     res = await query_mrkt_gifts(gift_info, mode)
     if "error" in res:
         await callback.message.answer(f"⚠️ {res['error']}", parse_mode="Markdown")
         return
 
-    labels = {
-        "both": "نفس النموذج والخلفية 🎨🧬",
-        "backdrop": "نفس الخلفية فقط 🎨",
-        "model": "نفس النموذج فقط 🧬",
-        "quicksell": "البيع الفوري (Quick Sell) ⚡",
+    qs_text = f"`{res['quick_sell_ton']:.2f} TON`" if res.get("quick_sell_ton") is not None else "`غير متاح`"
+    fl_text = f"`{res['floor_ton']:.2f} TON`" if res.get("floor_ton") is not None else "`غير متاح`"
+    await callback.message.answer(
+        f"🎁 **{gift_info['collection']} #{gift_info['number']}**\n"
+        f"⚡ **Quick Sell:** {qs_text}\n"
+        f"📉 **Floor:** {fl_text}",
+        parse_mode="Markdown",
+    )
+
+
+# ================= أمر الصوتيات (يوت + اسم الأغنية) =================
+def download_song_audio(query: str, out_dir: str) -> tuple[str | None, str | None]:
+    ydl_opts = {
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "default_search": "ytsearch1",
+        "outtmpl": os.path.join(out_dir, "%(title).60s.%(ext)s"),
+        "match_filter": yt_dlp.utils.match_filter_func("duration <= 600"),
     }
-    lines = [
-        f"🎁 **{gift_info['collection']} #{gift_info['number']}** — {labels.get(mode, mode)}",
-        "🏪 **المصدر:** MRKT",
-        f"⚡ **سعر Quick Sell:** `{res['quick_sell_ton']:.2f} TON`" if res.get("quick_sell_ton") is not None else "⚡ **سعر Quick Sell:** غير متاح حالياً",
-    ]
-    if res.get("floor_ton") is not None:
-        lines.append(f"📉 **أقل سعر معروض (Floor):** `{res['floor_ton']:.2f} TON`")
 
-    await callback.message.answer("\n".join(lines), parse_mode="Markdown")
-
-
-# ================= الواجهة الرئيسية وأوامر المساعدة والإدارة =================
-WELCOME_TEXT = (
-    "✨ **أهلاً بك في بوت مقتنيات وأسعار تليجرام** ✨\n"
-    "━━━━━━━━━━━━━━━━━━\n"
-    "💱 **حاسبة الصرف والعملات:**\n"
-    "• `صرف 100 دولار` · `صرف 1 جرام` · `صرف 5000 نجوم`\n"
-    "• اختصارات سريعة: `1as` · `1m` · `1g` · `1s`\n"
-    "• `سحب 5000 نجوم` — حساب صافي السحب\n\n"
-    "🎁 **تحليل الهدايا والأسعار:**\n"
-    "• أرسل أي رابط هدية `t.me/nft/...` للتحليل والفلور والكويك\n"
-    "• `كويك + الرابط` (أو عدة روابط) — البيع الفوري من MRKT\n"
-    "• الأسواق: MRKT · Portals · Getgems · Fragment · سوق تليجرام · Tonnel\n\n"
-    "⚙️ **أوامر المالك:** `/admin` · `/setmrkt`"
-)
-
-
-@router.message(Command("start", "help"))
-async def cmd_start(message: types.Message):
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="💱 أمثلة الصرف", callback_data="menu:exchange"),
-                InlineKeyboardButton(text="🏪 قائمة الأسواق", callback_data="menu:markets"),
-            ],
-            [InlineKeyboardButton(text="📋 كل الأوامر", callback_data="menu:commands")],
+    if shutil.which("ffmpeg"):
+        ydl_opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "128",
+            }
         ]
-    )
-    await message.answer(WELCOME_TEXT, parse_mode="Markdown", reply_markup=kb)
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"ytsearch1:{query}", download=True)
+        if not info:
+            return None, None
+        entry = info["entries"][0] if "entries" in info else info
+        title = entry.get("title") or query
+        filepath = ydl.prepare_filename(entry)
+
+        if shutil.which("ffmpeg"):
+            mp3_path = os.path.splitext(filepath)[0] + ".mp3"
+            if os.path.exists(mp3_path):
+                return mp3_path, title
+
+        if os.path.exists(filepath):
+            return filepath, title
+
+        for fname in os.listdir(out_dir):
+            candidate = os.path.join(out_dir, fname)
+            if os.path.isfile(candidate):
+                return candidate, title
+
+    return None, None
 
 
-@router.callback_query(F.data.startswith("menu:"))
-async def handle_menu_callbacks(callback: types.CallbackQuery):
-    section = callback.data.split(":", 1)[1]
-    if section == "exchange":
-        text = (
-            "💱 **حاسبة الصرف والاختصارات**\n"
-            "اكتب مباشرة في المحادثة:\n"
-            "• `صرف 100 دولار`\n"
-            "• `صرف 1 جرام`\n"
-            "• `صرف 5000 نجوم`\n"
-            "• `سحب 5000 نجوم`\n"
-            "• أو اكتب الاختصار: `1g` / `10s` / `1as` / `1m`"
+@router.message(F.text.regexp(r"^يوت\s+(.+)$"))
+async def handle_yt_audio(message: types.Message):
+    match = re.match(r"^يوت\s+(.+)$", (message.text or "").strip())
+    if not match:
+        return
+
+    query = match.group(1).strip()
+    status_msg = await message.reply(f"🎵 جاري البحث والتحميل: `{query}`...", parse_mode="Markdown")
+
+    tmp_dir = tempfile.mkdtemp(prefix="yt_audio_")
+    try:
+        loop = asyncio.get_running_loop()
+        audio_path, title = await loop.run_in_executor(None, download_song_audio, query, tmp_dir)
+
+        if not audio_path or not os.path.exists(audio_path):
+            await status_msg.edit_text("❌ تعذر تحميل المقطع أو أنه أطول من 10 دقائق.")
+            return
+
+        file_size_mb = os.path.getsize(audio_path) / (1024 * 1024)
+        if file_size_mb > 48:
+            await status_msg.edit_text("⚠️ حجم الملف الصوتي كبير جداً للإرسال عبر البوت.")
+            return
+
+        await message.reply_audio(
+            audio=FSInputFile(audio_path),
+            title=title[:60] if title else query[:60],
         )
-    elif section == "markets":
-        text = (
-            "🏪 **أسواق مقتنيات تليجرام**\n"
-            "• **MRKT:** بيع فوري (Quick Sell) وأعلى سيولة\n"
-            "• **Portals:** تداول بـ TON / Stars واسترداد نقدي\n"
-            "• **Getgems:** رسوم 1% ومزادات وبيع بالحزم\n"
-            "• **Fragment:** المنصة الرسمية لتليجرام\n"
-            "• **سوق تليجرام:** مدمج بالتطبيق بالنجوم والجرام\n"
-            "• **Tonnel:** مزادات وتداول هدايا وملصقات"
-        )
-    else:
-        text = WELCOME_TEXT
-
-    await callback.message.edit_text(
-        text,
-        parse_mode="Markdown",
-        reply_markup=callback.message.reply_markup,
-    )
-    await callback.answer()
+        await status_msg.delete()
+    except Exception as e:
+        logging.error(f"YT audio error ({query}): {e}")
+        await status_msg.edit_text("❌ حدث خطأ أثناء تجهيز الملف الصوتي.")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@router.message(Command("admin"))
-async def cmd_admin_panel(message: types.Message):
-    if not is_owner(message.from_user.id):
-        await message.answer("⛔ هذه اللوحة خاصة بصاحب البوت فقط.")
-        return
-    admins = get_bot_admins()
-    token_set = "✅ مضبوط" if get_setting("MRKT_TOKEN") else "❌ غير مضبوط"
-    await message.answer(
-        "👑 **لوحة الأدمن الخاصة بك**\n\n"
-        f"• المشرفون المرفوعون: `{len(admins)}`\n"
-        f"• توكن MRKT: {token_set}\n"
-        "• لتحديث التوكن: `/setmrkt <التوكن>`\n"
-        "• لرفع مشرف: `/addadmin <ID>` | للإزالة: `/deladmin <ID>`",
-        parse_mode="Markdown",
-    )
-
-
-@router.message(Command("addadmin"))
-async def cmd_add_admin(message: types.Message):
-    if not is_owner(message.from_user.id):
-        return
-    parts = message.text.split()
-    if len(parts) > 1 and parts[1].isdigit():
-        add_bot_admin(int(parts[1]))
-        await message.answer(f"✅ تم رفع `{parts[1]}` كمشرف.", parse_mode="Markdown")
-
-
-@router.message(Command("deladmin"))
-async def cmd_del_admin(message: types.Message):
-    if not is_owner(message.from_user.id):
-        return
-    parts = message.text.split()
-    if len(parts) > 1 and parts[1].isdigit():
-        remove_bot_admin(int(parts[1]))
-        await message.answer(f"🗑️ تمت إزالة `{parts[1]}` من الإشراف.", parse_mode="Markdown")
-
-
+# ================= أمر إعداد التوكن للمالك =================
 @router.message(Command("setmrkt"))
 async def cmd_set_mrkt(message: types.Message):
     if not is_owner(message.from_user.id):
@@ -536,10 +486,10 @@ async def cmd_set_mrkt(message: types.Message):
         await message.delete()
     except Exception:
         pass
-    await message.answer("✅ تم حفظ توكن MRKT بنجاح.")
+    await message.answer("✅ تم حفظ توكن MRKT.")
 
 
-# ================= خادم الويب والتشغيل الآمن على Render =================
+# ================= خادم الويب والتشغيل =================
 async def health_check(request):
     return web.Response(text="OK")
 
@@ -553,7 +503,6 @@ async def start_web_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    logging.info(f"Web server listening on port {port}")
 
 
 async def main():
@@ -568,7 +517,7 @@ async def main():
         except asyncio.CancelledError:
             break
         except Exception as e:
-            logging.error(f"إعادة محاولة الاتصال بعد خطأ مؤقت: {e}")
+            logging.error(f"إعادة محاولة الاتصال: {e}")
             await asyncio.sleep(5)
 
 
